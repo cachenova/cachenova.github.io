@@ -20,6 +20,7 @@
     "@tailwindcss/vite": "^4.1.18",
     "astro": "^5.16.6",
     "dayjs": "^1.11.19",
+    "gray-matter": "^4.0.3",
     "katex": "^0.16.22",
     "lodash.kebabcase": "^4.1.1",
     "plotly.js-dist-min": "^3.5.0",
