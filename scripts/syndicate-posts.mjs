@@ -8,7 +8,9 @@
  *     "added" in the push payload are syndicated (edits to existing posts
  *     are not re-syndicated, to avoid duplicate posts on the target sites).
  *   - workflow_dispatch (manual run): syndicates every published, non-draft
- *     post that isn't already recorded in the state file below.
+ *     post that isn't already recorded for every platform in the state file
+ *     below (so enabling a platform's secrets later backfills just that
+ *     platform, without re-publishing to ones already done).
  *
  * State file (.github/syndication-state.json) records which post already
  * has a dev.to / Hashnode article and its id/url, so re-running the
@@ -69,11 +71,24 @@ async function walk(dir) {
   return files;
 }
 
+/** Post id (state-file key), e.g. "lit-lab/compressing-reality-a-pca-deep-dive". */
+function toId(filePath) {
+  return path
+    .relative(BLOG_PATH, filePath)
+    .split(path.sep)
+    .join("/")
+    .replace(/\.(md|mdx)$/, "");
+}
+
+/** A post is done once every platform we know how to publish to has run. */
+function isFullySyndicated(entry) {
+  return Boolean(entry?.devto && entry?.hashnode);
+}
+
 /** Mirrors src/utils/getPath.ts so the canonical URL matches the live site. */
 function computePostMeta(filePath, id) {
   const relDir = path
-    .dirname(filePath)
-    .replace(BLOG_PATH, "")
+    .relative(BLOG_PATH, path.dirname(filePath))
     .split(path.sep)
     .filter(segment => segment !== "" && !segment.startsWith("_"))
     .map(slugifyStr);
@@ -109,13 +124,12 @@ async function getCandidateFiles() {
     return [];
   }
 
-  // Manual / workflow_dispatch run: catch up on anything not yet syndicated.
+  // Manual / workflow_dispatch run: catch up on anything not fully synced yet
+  // (e.g. a post whose dev.to publish succeeded but Hashnode's secrets were
+  // added later still needs to be reconsidered here).
   const state = await loadState();
   const all = await walk(BLOG_PATH);
-  return all.filter(file => {
-    const id = file.replace(`${BLOG_PATH}/`, "").replace(/\.(md|mdx)$/, "");
-    return !state[id];
-  });
+  return all.filter(file => !isFullySyndicated(state[toId(file)]));
 }
 
 /** Strips MDX-only syntax that syndication targets can't render. */
@@ -275,7 +289,7 @@ async function main() {
   for (const file of files) {
     const raw = await readFile(file, "utf8");
     const { data: frontmatter, content } = matter(raw);
-    const id = file.replace(`${BLOG_PATH}/`, "").replace(/\.(md|mdx)$/, "");
+    const id = toId(file);
 
     if (frontmatter.draft) {
       log(`Skipping draft: ${id}`);
@@ -285,8 +299,8 @@ async function main() {
       log(`Skipping scheduled (future) post: ${id}`);
       continue;
     }
-    if (state[id] && !DRY_RUN) {
-      log(`Already syndicated, skipping: ${id}`);
+    if (isFullySyndicated(state[id]) && !DRY_RUN) {
+      log(`Already fully syndicated, skipping: ${id}`);
       continue;
     }
 
@@ -301,27 +315,39 @@ async function main() {
 
     log(`\nSyndicating: ${post.title} (${canonicalUrl})`);
 
-    const results = { title: post.title, canonicalUrl, syndicatedAt: now.toISOString() };
+    // Merge into (rather than replace) any existing entry, so a backfill run
+    // that only publishes a newly-enabled platform doesn't drop the record
+    // of a platform that was already published.
+    const existing = state[id] ?? {};
+    const results = { ...existing, title: post.title, canonicalUrl, syndicatedAt: now.toISOString() };
     let anyPublished = false;
 
-    try {
-      const devto = await publishToDevto(post);
-      if (devto) {
-        results.devto = devto;
-        anyPublished = true;
+    if (existing.devto) {
+      log(`  [dev.to] Already syndicated, skipping.`);
+    } else {
+      try {
+        const devto = await publishToDevto(post);
+        if (devto) {
+          results.devto = devto;
+          anyPublished = true;
+        }
+      } catch (err) {
+        warn(`  [dev.to] Failed: ${err.message}`);
       }
-    } catch (err) {
-      warn(`  [dev.to] Failed: ${err.message}`);
     }
 
-    try {
-      const hashnode = await publishToHashnode(post);
-      if (hashnode) {
-        results.hashnode = hashnode;
-        anyPublished = true;
+    if (existing.hashnode) {
+      log(`  [Hashnode] Already syndicated, skipping.`);
+    } else {
+      try {
+        const hashnode = await publishToHashnode(post);
+        if (hashnode) {
+          results.hashnode = hashnode;
+          anyPublished = true;
+        }
+      } catch (err) {
+        warn(`  [Hashnode] Failed: ${err.message}`);
       }
-    } catch (err) {
-      warn(`  [Hashnode] Failed: ${err.message}`);
     }
 
     if (anyPublished && !DRY_RUN) {
